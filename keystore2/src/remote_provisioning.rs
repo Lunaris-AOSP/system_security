@@ -79,16 +79,8 @@ impl RemProvState {
         })
     }
 
-    /// Fetches attestation key and corresponding certificates from RKPD.
-    pub fn get_rkpd_attestation_key_and_certs(
-        &self,
-        key: &KeyDescriptor,
-        caller_uid: AppUid,
-        params: &[KeyParameter],
-    ) -> Result<Option<(AttestationKey, Vec<u8>)>> {
-        if !self.is_asymmetric_key(params) || key.domain != Domain::APP {
-            Ok(None)
-        } else if self.security_level != SecurityLevel::STRONGBOX
+    fn use_cert_processor_for_key(&self, key: &KeyDescriptor) -> bool {
+        self.security_level != SecurityLevel::STRONGBOX
             && !crate::security_level::is_internal_tee_probe_alias(key.alias.as_deref())
             && !self.is_rkp_only()
             && rustutils::system_properties::read_bool(
@@ -96,6 +88,18 @@ impl RemProvState {
                 true,
             )
             .unwrap_or(true)
+    }
+
+    /// Fetches attestation key and corresponding certificates from RKPD.
+    pub fn get_rkpd_attestation_key_and_certs(
+        &self,
+        key: &KeyDescriptor,
+        caller_uid: AppUid,
+        params: &[KeyParameter],
+    ) -> Result<Option<(AttestationKey, Vec<u8>)>> {
+        if !self.is_asymmetric_key(params)
+            || key.domain != Domain::APP
+            || self.use_cert_processor_for_key(key)
         {
             Ok(None)
         } else {
