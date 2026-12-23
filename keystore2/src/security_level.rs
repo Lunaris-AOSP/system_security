@@ -35,7 +35,7 @@ use crate::utils::{
     check_device_attestation_permissions, check_key_permission,
     check_unique_id_attestation_permissions, is_device_id_attestation_tag,
     key_characteristics_to_internal, log_security_safe_params, watchdog as wd, AndroidUserId,
-    AppUid, Challenge, UNDEFINED_NOT_AFTER,
+    AppUid, Challenge, AID_SYSTEM, UNDEFINED_NOT_AFTER,
 };
 use crate::{
     database::{
@@ -144,12 +144,18 @@ fn is_attestation_unavailable(e: &anyhow::Error) -> bool {
 /// re-runs the same boot-hash probe, recursing (and deadlocking) across the keystore2 ->
 /// system_server binder boundary during boot. Skip post-processing and fallback for these
 /// probe aliases.
-pub(crate) fn is_internal_tee_probe_alias(alias: Option<&str>) -> bool {
+fn is_internal_tee_probe_alias(alias: Option<&str>) -> bool {
     matches!(
         alias,
         Some(a) if a.starts_with("trickystore_attestation_key")
             || a.starts_with("TrickyStoreTeeCheck")
     )
+}
+
+/// system_server's own probes must bypass the processor: it runs in system_server and
+/// can need a lock the probing thread holds while waiting for this call.
+pub(crate) fn is_system_tee_probe(caller_uid: AppUid, alias: Option<&str>) -> bool {
+    caller_uid == AID_SYSTEM && is_internal_tee_probe_alias(alias)
 }
 
 impl KeystoreSecurityLevel {
@@ -623,6 +629,7 @@ impl KeystoreSecurityLevel {
     fn maybe_post_process_attestation_chain(
         &self,
         creation_result: KeyCreationResult,
+        caller_uid: AppUid,
     ) -> KeyCreationResult {
         if !creation_result.certificateChain.is_empty() {
             let _wp = self.watch_millis(
@@ -633,8 +640,11 @@ impl KeystoreSecurityLevel {
                 1000, // Post processing may take a little while due to an external call.
             );
             let mut result = creation_result;
-            result.certificateChain =
-                process_certificate_chain(result.certificateChain, Vec::new());
+            result.certificateChain = process_certificate_chain(
+                result.certificateChain,
+                Vec::new(),
+                caller_uid.0 as u32,
+            );
             result
         } else {
             creation_result
@@ -746,7 +756,7 @@ impl KeystoreSecurityLevel {
             .context(ks_err!("Trying to get aaid."))?;
 
         let has_attestation_challenge = params.iter().any(|p| p.tag == Tag::ATTESTATION_CHALLENGE);
-        let is_tee_probe = is_internal_tee_probe_alias(key.alias.as_deref());
+        let is_tee_probe = is_system_tee_probe(caller_uid, key.alias.as_deref());
         let should_post_process = has_attestation_challenge
             && !is_tee_probe
             && self.security_level != SecurityLevel::STRONGBOX
@@ -790,7 +800,7 @@ impl KeystoreSecurityLevel {
                 .map(|(result, _)| result)
                 .map(|result| {
                     if should_post_process {
-                        self.maybe_post_process_attestation_chain(result)
+                        self.maybe_post_process_attestation_chain(result, caller_uid)
                     } else {
                         result
                     }
@@ -832,8 +842,11 @@ impl KeystoreSecurityLevel {
                         // post-processing is successful or it would fallback to the original chain
                         // on failure. In either case, we should get back the certificate chain
                         // that is fit for storing with the newly generated key.
-                        result.certificateChain =
-                            process_certificate_chain(result.certificateChain, attestation_certs);
+                        result.certificateChain = process_certificate_chain(
+                            result.certificateChain,
+                            attestation_certs,
+                            caller_uid.0 as u32,
+                        );
                     } else {
                         // The `certificateChain` in a `KeyCreationResult` should normally have one
                         // `Certificate` for each certificate in the chain. To avoid having to
@@ -864,7 +877,7 @@ impl KeystoreSecurityLevel {
             ))
             .map(|result| {
                 if should_post_process {
-                    self.maybe_post_process_attestation_chain(result)
+                    self.maybe_post_process_attestation_chain(result, caller_uid)
                 } else {
                     result
                 }
